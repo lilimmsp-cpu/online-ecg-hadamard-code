@@ -16,7 +16,7 @@ from scipy.stats import gaussian_kde
 
 from src import config as C
 from src.features import lbp_codes, mrlbp
-from src.model import hadamard_codes
+from src.model import hadamard_codes, pairwise_dist, verification_curves
 
 st.set_page_config(page_title="Online ECG Biometrics · Hadamard", page_icon="❤️", layout="wide")
 
@@ -280,65 +280,254 @@ with tab3:
                       yaxis_title="‖ΔW‖F / ‖W‖F")
     st.plotly_chart(style(fig, 300), width="stretch")
 
-# ============================================================================ Вкладка 4
-with tab4:
-    gen, imp, thr0 = M["genuine"], M["impostor"], float(M["eer_thr"])
-    st.caption(f"Основний seed = {C.SEED}, після останнього чанку: {len(gen)} genuine і {len(imp)} impostor пар "
-               "(кожен тестовий цикл проти еталона кожної з 47 осіб).")
-    thr = st.slider("Поріг прийняття (евклідова відстань)", float(min(gen.min(), imp.min())),
-                    float(np.percentile(imp, 99)), thr0)
-    far = float((imp <= thr).mean())
-    frr = float((gen > thr).mean())
-    c = st.columns(3)
-    c[0].metric("FAR при порозі", f"{100 * far:.2f}%")
-    c[1].metric("FRR при порозі", f"{100 * frr:.2f}%")
-    c[2].metric("EER (seed 0)", f"{100 * float(M['eer']):.2f}%", help=f"Поріг EER = {thr0:.2f}")
 
-    xs = np.linspace(min(gen.min(), imp.min()), np.percentile(imp, 99.5), 400)
+# ============================================================================ Вкладка 4
+LIGHT_GRAY, INK = "#c3c2b7", "#52514e"
+
+
+def subj_name(s) -> str:
+    """Підпис особи: номер запису MIT-BIH (201 і 202 — одна людина)."""
+    return "201+202" if int(s) == 201 else str(int(s))
+
+
+@st.cache_data
+def latent_distances(chunk: int, ref_mode: str):
+    """Відстані тестових запитів до 47 еталонів після чанку `chunk`.
+
+    ref_mode="mean": еталон — латентний вектор середнього навчального циклу (як у статті);
+    ref_mode="code": еталон — сам код Адамара особи.
+    """
+    W = M["W"][chunk - 1].astype(np.float64)
+    Q = M["Fte"].astype(np.float64) @ W
+    if ref_mode == "mean":
+        E = M["Fe"].astype(np.float64) @ W
+    else:
+        H = hadamard_codes(C.HADAMARD_ORDER)
+        col = dict(zip(M["code_subjects"].tolist(), M["code_cols"].tolist()))
+        E = np.stack([H[:, col[int(s)]] for s in M["e_ids"]])
+    D = pairwise_dist(Q, E)
+    vc = verification_curves(D, M["yte"], M["e_ids"])
+    return D, vc
+
+
+with tab4:
+    yte, ytr, e_ids = M["yte"], M["ytr"], M["e_ids"]
+    beats_te, beats_tr = M["beats_te"].astype(float), M["beats_tr"].astype(float)
+    tb = (np.arange(C.BEAT_LEN) - C.BEAT_PRE) / C.FS * 1000
+    mean_beat = {int(s): beats_tr[ytr == s].mean(0) for s in e_ids}
+
+    st.caption(f"Основний seed = {C.SEED}. Кожен із {len(yte)} тестових циклів (5 на особу) порівнюється "
+               f"з еталонами всіх {len(e_ids)} осіб у латентному просторі r = {C.R_DIM}.")
+    c = st.columns([1, 1.4, 2])
+    chunk = c[0].selectbox("Стан моделі після чанку", list(range(1, len(C.CHUNK_SIZES) + 1)),
+                           index=len(C.CHUNK_SIZES) - 1)
+    ref_label = c[1].radio("Еталон особи", ["Середній цикл (як у статті)", "Код Адамара"], horizontal=True)
+    ref_mode = "mean" if ref_label.startswith("Середній") else "code"
+    D, vc = latent_distances(chunk, ref_mode)
+    gen, imp = vc["genuine"], vc["impostor"]
+    pred = e_ids[np.argmin(D, 1)]
+    thr = c[2].slider("Поріг прийняття (евклідова відстань)", float(min(gen.min(), imp.min())),
+                      float(np.percentile(imp, 99)), float(vc["eer_thr"]), key=f"thr_{chunk}_{ref_mode}")
+    far, frr = float((imp <= thr).mean()), float((gen > thr).mean())
+
+    k = st.columns(4)
+    k[0].metric("Rank-1", f"{100 * (pred == yte).mean():.2f}%")
+    k[1].metric("EER", f"{100 * vc['eer']:.2f}%", help=f"Поріг EER = {vc['eer_thr']:.2f}")
+    k[2].metric("FAR при порозі", f"{100 * far:.2f}%", help="Частка «чужих» пар, що пройшли поріг")
+    k[3].metric("FRR при порозі", f"{100 * frr:.2f}%", help="Частка «своїх» пар, відхилених порогом")
+
+    # ---------------------------------------------------------------- 1. загальний розподіл
+    st.subheader("1. «Свої» проти «чужих»: розподіл відстаней")
+    lo, hi = float(min(gen.min(), imp.min())), float(np.percentile(imp, 99.7))
+    xs = np.linspace(lo, hi, 500)
+    kg, ki = gaussian_kde(gen)(xs), gaussian_kde(imp)(xs)
     fig = go.Figure()
-    fig.add_trace(go.Histogram(x=imp, histnorm="probability density", name="Impostor («чужі»)",
-                               marker_color=ORANGE, opacity=0.45, nbinsx=80))
-    fig.add_trace(go.Histogram(x=gen, histnorm="probability density", name="Genuine («свої»)",
-                               marker_color=BLUE, opacity=0.55, nbinsx=40))
-    fig.add_trace(go.Scatter(x=xs, y=gaussian_kde(imp)(xs), name="Щільність impostor",
-                             line=dict(color=ORANGE, width=2)))
-    fig.add_trace(go.Scatter(x=xs, y=gaussian_kde(gen)(xs), name="Щільність genuine",
-                             line=dict(color=BLUE, width=2)))
-    fig.add_vline(x=thr, line_dash="dash", line_color="#52514e", annotation_text=f"поріг {thr:.2f}")
-    fig.update_layout(barmode="overlay", title="Розподіл евклідових відстаней до еталонів",
-                      xaxis_title="Евклідова відстань у латентному просторі", yaxis_title="Щільність")
-    st.plotly_chart(style(fig, 420), width="stretch")
+    fig.add_trace(go.Histogram(x=gen, histnorm="probability density", name=f"Genuine — «свої» ({len(gen)})",
+                               marker_color=BLUE, opacity=0.35, xbins=dict(start=lo, end=hi, size=(hi - lo) / 60)))
+    fig.add_trace(go.Histogram(x=imp, histnorm="probability density", name=f"Impostor — «чужі» ({len(imp)})",
+                               marker_color=ORANGE, opacity=0.35, xbins=dict(start=lo, end=hi, size=(hi - lo) / 60)))
+    fig.add_trace(go.Scatter(x=xs, y=kg, mode="lines", line=dict(color=BLUE, width=2.5), showlegend=False,
+                             hovertemplate="d = %{x:.2f}<br>щільність «своїх» %{y:.3f}<extra></extra>"))
+    fig.add_trace(go.Scatter(x=xs, y=ki, mode="lines", line=dict(color=ORANGE, width=2.5), showlegend=False,
+                             hovertemplate="d = %{x:.2f}<br>щільність «чужих» %{y:.3f}<extra></extra>"))
+    m_ = xs <= thr
+    fig.add_trace(go.Scatter(x=xs[m_], y=ki[m_], fill="tozeroy", mode="none", fillcolor="rgba(235,104,52,0.45)",
+                             name=f"FAR {100 * far:.1f}% — «чужі», прийняті", hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=xs[~m_], y=kg[~m_], fill="tozeroy", mode="none", fillcolor="rgba(42,120,214,0.45)",
+                             name=f"FRR {100 * frr:.1f}% — «свої», відхилені", hoverinfo="skip"))
+    fig.add_vline(x=thr, line_dash="dash", line_color=INK, annotation_text=f"поріг {thr:.2f}",
+                  annotation_position="top")
+    fig.add_annotation(x=thr, y=1.02, yref="paper", xanchor="right", showarrow=False, text="← прийняти  ",
+                       font=dict(color=INK))
+    fig.add_annotation(x=thr, y=1.02, yref="paper", xanchor="left", showarrow=False, text="  відхилити →",
+                       font=dict(color=INK))
+    fig.update_layout(barmode="overlay", xaxis_title="Евклідова відстань запит → еталон",
+                      yaxis_title="Щільність", margin=dict(t=90))
+    st.plotly_chart(style(fig, 420).update_layout(margin=dict(t=90)), width="stretch")
+
+    # ---------------------------------------------------------------- 2. окремий пацієнт
+    st.subheader("2. Порівняння пацієнтів: ЕКГ і відстані")
+    names = [subj_name(s) for s in e_ids]
+    c = st.columns(2)
+    a_name = c[0].selectbox("Пацієнт (запити)", names, index=0, key="pat_a")
+    a = int(e_ids[names.index(a_name)])
+    ia = np.flatnonzero(yte == a)
+    Da = D[ia]                                            # 5 × 47
+    own_col = int(np.flatnonzero(e_ids == a)[0])
+    other = np.delete(np.arange(len(e_ids)), own_col)
+    nearest_imp = int(other[np.argmin(Da[:, other].mean(0))])
+    b_name = c[1].selectbox("Порівняти з пацієнтом", names, index=nearest_imp, key=f"pat_b_{a}",
+                            help="За замовчуванням — найближчий «чужий» еталон для обраного пацієнта")
+    b = int(e_ids[names.index(b_name)])
+    b_col = names.index(b_name)
+
+    correct = int((pred[ia] == a).sum())
+    own_rank = int((Da.mean(0) < Da[:, own_col].mean()).sum()) + 1
+    accepted = int((Da[:, own_col] <= thr).sum())
+    k = st.columns(4)
+    k[0].metric(f"Rank-1 для {a_name}", f"{correct} / {len(ia)}")
+    k[1].metric("Свій еталон у рейтингу", f"#{own_rank} з {len(e_ids)}", help="За середньою відстанню 5 запитів")
+    k[2].metric("Прийнято порогом («свої»)", f"{accepted} / {len(ia)}")
+    k[3].metric(f"Відстань до {b_name} − до себе", f"{Da[:, b_col].mean() - Da[:, own_col].mean():+.2f}",
+                help="Додатне значення — запити ближчі до свого еталона, ніж до порівнюваного")
+
+    # ЕКГ двох пацієнтів поруч + накладення середніх
+    ya = np.concatenate([beats_tr[ytr == a], beats_te[yte == a], beats_tr[ytr == b], beats_te[yte == b]])
+    yr = [float(ya.min()) - 0.1, float(ya.max()) + 0.1]
+    fig = make_subplots(rows=1, cols=3, shared_yaxes=True, horizontal_spacing=0.04,
+                        subplot_titles=(f"Пацієнт {a_name}", f"Пацієнт {b_name}", "Еталони поруч"))
+    for col, s, color in [(1, a, BLUE), (2, b, ORANGE)]:
+        for j, bt in enumerate(beats_tr[ytr == s]):
+            fig.add_trace(go.Scatter(x=tb, y=bt, mode="lines", line=dict(color=LIGHT_GRAY, width=1),
+                                     name="Навчальні цикли (7)", legendgroup="tr", showlegend=(col == 1 and j == 0),
+                                     hoverinfo="skip"), 1, col)
+        for j, bt in enumerate(beats_te[yte == s]):
+            fig.add_trace(go.Scatter(x=tb, y=bt, mode="lines", line=dict(color=color, width=1), opacity=0.6,
+                                     name=f"Тестові цикли {subj_name(s)} (5)", showlegend=(j == 0),
+                                     hoverinfo="skip"), 1, col)
+        fig.add_trace(go.Scatter(x=tb, y=mean_beat[s], mode="lines", line=dict(color=color, width=3),
+                                 name=f"Еталон {subj_name(s)} (середній цикл)",
+                                 hovertemplate="%{x:.0f} мс: %{y:.2f} мВ<extra></extra>"), 1, col)
+        fig.add_trace(go.Scatter(x=tb, y=mean_beat[s], mode="lines", line=dict(color=color, width=3),
+                                 showlegend=False, hovertemplate=f"{subj_name(s)}: %{{y:.2f}} мВ<extra></extra>"), 1, 3)
+    for col in (1, 2, 3):
+        fig.update_xaxes(title_text="мс від R-піку", row=1, col=col)
+    fig.update_yaxes(title_text="мВ", range=yr, row=1, col=1)
+    st.plotly_chart(style(fig, 400).update_layout(legend=dict(y=-0.25, yanchor="top"), margin=dict(b=80)),
+                    width="stretch")
+
+    # Відстані до всіх 47 еталонів, від найближчого
+    order = np.argsort(Da.mean(0))
+    colors = [BLUE if i == own_col else ORANGE if i == b_col else LIGHT_GRAY for i in order]
+    fig = go.Figure(go.Bar(
+        x=[names[i] for i in order], y=Da.mean(0)[order], marker_color=colors,
+        error_y=dict(type="data", symmetric=False, array=(Da.max(0) - Da.mean(0))[order],
+                     arrayminus=(Da.mean(0) - Da.min(0))[order], color=INK, thickness=1),
+        customdata=np.stack([Da.min(0)[order], Da.max(0)[order]], 1),
+        hovertemplate="еталон %{x}<br>середня %{y:.2f} (мін %{customdata[0]:.2f}, макс %{customdata[1]:.2f})"
+                      "<extra></extra>"))
+    fig.add_hline(y=thr, line_dash="dash", line_color=INK, annotation_text=f"поріг {thr:.2f}",
+                  annotation_position="top left")
+    fig.update_layout(title=f"Відстані 5 тестових циклів пацієнта {a_name} до еталонів усіх {len(e_ids)} осіб"
+                            f"<br><sup>відсортовано від найближчого; синій — свій еталон, помаранчевий — {b_name}, "
+                            "риски — мін…макс по 5 циклах</sup>",
+                      xaxis_title="Еталон (запис MIT-BIH)", yaxis_title="Евклідова відстань",
+                      xaxis_type="category", bargap=0.25)
+    st.plotly_chart(style(fig, 400), width="stretch")
+
+    # Кожен тестовий цикл окремо: ЕКГ + відстані
+    st.markdown(f"**Кожен тестовий цикл пацієнта {a_name}:** чорний — запит, синій — свій еталон, "
+                "помаранчевий — еталон, який обрала модель (якщо помилка), сірий пунктир — "
+                f"еталон {b_name}.")
+    fig = make_subplots(rows=1, cols=len(ia), shared_yaxes=True, horizontal_spacing=0.02,
+                        subplot_titles=[("✅ " if pred[q] == a else "❌ ") + f"цикл {j + 1}: → {subj_name(pred[q])}"
+                                        for j, q in enumerate(ia)])
+    rows = []
+    for j, q in enumerate(ia):
+        p = int(pred[q])
+        fig.add_trace(go.Scatter(x=tb, y=mean_beat[b], mode="lines", line=dict(color=GRAY, width=1.5, dash="dot"),
+                                 showlegend=False, hoverinfo="skip"), 1, j + 1)
+        fig.add_trace(go.Scatter(x=tb, y=mean_beat[a], mode="lines", line=dict(color=BLUE, width=2.5),
+                                 showlegend=False, hoverinfo="skip"), 1, j + 1)
+        if p != a:
+            fig.add_trace(go.Scatter(x=tb, y=mean_beat[p], mode="lines", line=dict(color=ORANGE, width=2.5),
+                                     showlegend=False, hoverinfo="skip"), 1, j + 1)
+        fig.add_trace(go.Scatter(x=tb, y=beats_te[q], mode="lines", line=dict(color="#0b0b0b", width=1.3),
+                                 showlegend=False, hovertemplate="%{x:.0f} мс: %{y:.2f} мВ<extra></extra>"), 1, j + 1)
+        d_row = D[q]
+        rows.append({"Цикл": j + 1, "До свого (" + a_name + ")": d_row[own_col],
+                     "До " + b_name: d_row[b_col],
+                     "Найближчий чужий": subj_name(e_ids[other[np.argmin(d_row[other])]]),
+                     "Відстань до нього": d_row[other].min(),
+                     "Ранг свого": int((d_row < d_row[own_col]).sum()) + 1,
+                     "Rank-1 прогноз": subj_name(p),
+                     "Верифікація (поріг)": "прийнято" if d_row[own_col] <= thr else "відхилено"})
+    fig.update_yaxes(range=yr)
+    fig.update_xaxes(showticklabels=False)
+    fig.update_annotations(font_size=12)
+    st.plotly_chart(style(fig, 260).update_layout(margin=dict(t=50)), width="stretch")
+    st.dataframe(pd.DataFrame(rows).round(3), hide_index=True, width="stretch")
+
+    # ---------------------------------------------------------------- 3. усі пацієнти
+    st.subheader("3. Усі пацієнти: запас розділення")
+    own_d = np.array([D[yte == s][:, i].mean() for i, s in enumerate(e_ids)])
+    imp_d = np.array([np.delete(D[yte == s], i, 1).min(1).mean() for i, s in enumerate(e_ids)])
+    acc_s = np.array([(pred[yte == s] == s).mean() for s in e_ids])
+    o = np.argsort(imp_d - own_d)
+    fig = go.Figure()
+    for n_, i in enumerate(o):
+        fig.add_trace(go.Scatter(x=[own_d[i], imp_d[i]], y=[names[i]] * 2, mode="lines",
+                                 line=dict(color=LIGHT_GRAY if names[i] != a_name else INK, width=2),
+                                 showlegend=False, hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=own_d[o], y=[names[i] for i in o], mode="markers", name="До свого еталона",
+                             marker=dict(color=BLUE, size=9, line=dict(color="white", width=1.5)),
+                             customdata=100 * acc_s[o],
+                             hovertemplate="%{y}: до свого %{x:.2f}<br>Rank-1 %{customdata:.0f}%<extra></extra>"))
+    fig.add_trace(go.Scatter(x=imp_d[o], y=[names[i] for i in o], mode="markers",
+                             name="До найближчого чужого",
+                             marker=dict(color=ORANGE, size=9, line=dict(color="white", width=1.5)),
+                             hovertemplate="%{y}: до найближчого чужого %{x:.2f}<extra></extra>"))
+    fig.add_vline(x=thr, line_dash="dash", line_color=INK, annotation_text=f"поріг {thr:.2f}")
+    fig.update_layout(title="Середня відстань тестових циклів кожного пацієнта: до свого vs до найближчого чужого"
+                            "<br><sup>угорі — пацієнти, яких найлегше сплутати (помаранчева точка лівіше "
+                            "синьої = частіше помилка)</sup>",
+                      xaxis_title="Евклідова відстань", yaxis=dict(type="category", autorange="reversed",
+                                                                  tickfont=dict(size=10)))
+    st.plotly_chart(style(fig, 900), width="stretch")
 
     left, right = st.columns(2)
+    lab = names
     with left:
-        D = M["D"][-1]
-        yte, e_ids = M["yte"], M["e_ids"]
         avg = np.stack([D[yte == s].mean(0) for s in e_ids])
-        lab = [str(s) for s in e_ids]
-        fig = go.Figure(go.Heatmap(z=avg, x=lab, y=lab, colorscale=SEQ_BLUE_R,
-                                   colorbar=dict(title="відстань"),
+        fig = go.Figure(go.Heatmap(z=avg, x=lab, y=lab, colorscale=SEQ_BLUE_R, colorbar=dict(title="відстань"),
                                    hovertemplate="запит %{y} → еталон %{x}: %{z:.2f}<extra></extra>"))
-        fig.update_layout(title="Середня відстань: тестові цикли → еталони<br><sup>темніше = ближче; діагональ — «свої»</sup>",
-                          xaxis_title="Еталон (код/особа)", yaxis_title="Запит (особа)",
-                          yaxis_autorange="reversed")
-        st.plotly_chart(style(fig, 520), width="stretch")
+        ra = names.index(a_name)
+        fig.add_shape(type="rect", x0=-0.5, x1=len(lab) - 0.5, y0=ra - 0.5, y1=ra + 0.5,
+                      line=dict(color=ORANGE, width=2))
+        fig.update_layout(title=f"Матриця відстаней запит → еталон<br><sup>темніше = ближче; рамка — пацієнт "
+                                f"{a_name}</sup>", xaxis_title="Еталон", yaxis_title="Запит (особа)",
+                          xaxis_type="category", yaxis_type="category", yaxis_autorange="reversed")
+        st.plotly_chart(style(fig, 560), width="stretch")
     with right:
-        pred = M["pred"][-1]
         cm = pd.crosstab(pd.Categorical(yte, e_ids), pd.Categorical(pred, e_ids), dropna=False).to_numpy()
         fig = go.Figure(go.Heatmap(z=cm, x=lab, y=lab, colorscale=SEQ_BLUE, zmin=0, zmax=C.N_TEST,
                                    colorbar=dict(title="к-сть"),
                                    hovertemplate="справжня %{y} → прогноз %{x}: %{z}<extra></extra>"))
-        acc = float((pred == yte).mean())
-        fig.update_layout(title=f"Матриця плутанини Rank-1 (точність {100 * acc:.2f}%)",
-                          xaxis_title="Прогноз", yaxis_title="Справжня особа", yaxis_autorange="reversed")
-        st.plotly_chart(style(fig, 520), width="stretch")
+        fig.update_layout(title=f"Матриця плутанини Rank-1<br><sup>точність {100 * (pred == yte).mean():.2f}%"
+                                "</sup>", xaxis_title="Прогноз", yaxis_title="Справжня особа",
+                          xaxis_type="category", yaxis_type="category", yaxis_autorange="reversed")
+        st.plotly_chart(style(fig, 560), width="stretch")
 
+    # ---------------------------------------------------------------- 4. ROC / DET
+    st.subheader("4. Криві ROC і DET")
     left, right = st.columns(2)
-    FAR, FRR = M["far"], M["frr"]
+    FAR, FRR = vc["far"], vc["frr"]
     with left:
         fig = go.Figure()
-        fig.add_trace(go.Scatter(x=100 * FAR, y=100 * (1 - FRR), name="ROC", line=dict(color=BLUE, width=2)))
-        fig.add_trace(go.Scatter(x=[0, 100], y=[0, 100], name="Випадковий", mode="lines", line=dict(color=GRAY, dash="dot", width=1)))
+        fig.add_trace(go.Scatter(x=100 * FAR, y=100 * (1 - FRR), name="ROC", mode="lines",
+                                 line=dict(color=BLUE, width=2)))
+        fig.add_trace(go.Scatter(x=[0, 100], y=[0, 100], name="Випадковий", mode="lines",
+                                 line=dict(color=GRAY, dash="dot", width=1)))
         fig.add_trace(go.Scatter(x=[100 * far], y=[100 * (1 - frr)], mode="markers", name="Поточний поріг",
                                  marker=dict(color=ORANGE, size=11, line=dict(color="white", width=2))))
         auc = float(np.trapezoid(1 - FRR, FAR))
@@ -348,12 +537,14 @@ with tab4:
         eps = 1e-4
         fig = go.Figure()
         fig.add_trace(go.Scatter(x=100 * np.clip(FAR, eps, 1), y=100 * np.clip(FRR, eps, 1), name="DET",
-                                 line=dict(color=BLUE, width=2)))
+                                 mode="lines", line=dict(color=BLUE, width=2)))
         fig.add_trace(go.Scatter(x=[0.01, 100], y=[0.01, 100], name="FAR = FRR", mode="lines",
                                  line=dict(color=GRAY, dash="dot", width=1)))
-        fig.add_trace(go.Scatter(x=[100 * float(M["eer"])], y=[100 * float(M["eer"])], mode="markers",
-                                 name=f"EER = {100 * float(M['eer']):.2f}%",
+        fig.add_trace(go.Scatter(x=[100 * vc["eer"]], y=[100 * vc["eer"]], mode="markers",
+                                 name=f"EER = {100 * vc['eer']:.2f}%",
                                  marker=dict(color=ORANGE, size=11, line=dict(color="white", width=2))))
+        fig.add_trace(go.Scatter(x=[100 * max(far, eps)], y=[100 * max(frr, eps)], mode="markers",
+                                 name="Поточний поріг", marker=dict(color=INK, size=9, symbol="diamond")))
         fig.update_xaxes(type="log", title="FAR, % (лог.)")
         fig.update_yaxes(type="log", title="FRR, % (лог.)")
         fig.update_layout(title="DET-крива (FAR проти FRR)")
