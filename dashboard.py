@@ -1,0 +1,360 @@
+"""Науковий дашборд: відтворення Wang et al., «Online ECG Biometrics via Hadamard Code» (ICASSP 2022).
+
+Запуск:  venv\\Scripts\\streamlit run dashboard.py
+Усі дані беруться з кешу (`cache/`, `results/`), створеного `python -m src.run_experiment`.
+"""
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+from plotly.subplots import make_subplots
+from scipy.stats import gaussian_kde
+
+from src import config as C
+from src.features import lbp_codes, mrlbp
+from src.model import hadamard_codes
+
+st.set_page_config(page_title="Online ECG Biometrics · Hadamard", page_icon="❤️", layout="wide")
+
+# Палітра (валідована категоріальна + послідовна синя + дивергентна синя↔червона)
+BLUE, ORANGE, AQUA, GRAY, RED = "#2a78d6", "#eb6834", "#1baf7a", "#8a8984", "#e34948"
+SEQ_BLUE = [[0, "#f0efec"], [0.25, "#9ec5f4"], [0.5, "#3987e5"], [0.75, "#1c5cab"], [1, "#0d366b"]]
+SEQ_BLUE_R = [[1 - p, c] for p, c in SEQ_BLUE][::-1]   # темніше = менша відстань
+DIVERGING =[[0, RED], [0.5, "#f0efec"], [1, BLUE]]
+PAPER = dict(rank1=0.9915, eer=0.0064)  # Таблиця 1 статті (MIT-BIH, «OURS»)
+
+
+def style(fig: go.Figure, height: int = 380) -> go.Figure:
+    """Єдиний стриманий стиль графіків: тонка сітка, легенда зверху, hover по осі."""
+    fig.update_layout(height=height, margin=dict(l=10, r=10, t=70, b=10), template="plotly_white",
+                      legend=dict(orientation="h", y=1.0, yanchor="bottom", x=0), font=dict(size=13),
+                      title=dict(y=0.98, yanchor="top"))
+    fig.update_xaxes(gridcolor="#ecebe8", zeroline=False)
+    fig.update_yaxes(gridcolor="#ecebe8", zeroline=False)
+    return fig
+
+
+# ----------------------------------------------------------------------------- дані
+@st.cache_data
+def load_summary():
+    """Зведені метрики, конфігурація та середовище."""
+    return json.load(open(C.RESULTS_DIR / "summary.json", encoding="utf-8"))
+
+
+@st.cache_data
+def load_tables():
+    """Метрики по чанках для всіх seed, batch-еталон і якість детекції R-піків."""
+    return (pd.read_csv(C.RESULTS_DIR / "chunk_metrics_all_seeds.csv"),
+            pd.read_csv(C.RESULTS_DIR / "batch_baseline_all_seeds.csv"),
+            pd.read_csv(C.RESULTS_DIR / "rpeak_detection_quality.csv"))
+
+
+@st.cache_data
+def load_main():
+    """Детальні результати основного seed (W, відстані, ROC, ознаки)."""
+    z = np.load(C.CACHE_DIR / f"main_seed{C.SEED}.npz")
+    return {k: z[k] for k in z.files}
+
+
+@st.cache_data
+def load_previews():
+    """10-секундні прев'ю сигналів (сирий, базова лінія, відфільтрований) і вибірки циклів."""
+    s = np.load(C.CACHE_DIR / "signal_preview.npz")
+    b = np.load(C.CACHE_DIR / "beats_preview.npz")
+    return {k: s[k] for k in s.files}, {k: b[k] for k in b.files}
+
+
+summary = load_summary()
+S = summary["summary"]
+chunks, batch, rq = load_tables()
+M = load_main()
+sig_prev, beat_prev = load_previews()
+n_seeds = S["n_seeds"]
+
+st.title("Онлайн ECG-біометрія на кодах Адамара — відтворення")
+st.caption("Wang K., Yang G., Huang Y., Yang L., Yin Y. *Online ECG Biometrics via Hadamard Code.* "
+           "ICASSP 2022, pp. 2924–2928. DOI: 10.1109/ICASSP43922.2022.9747753 · База: MIT-BIH Arrhythmia (47 осіб)")
+
+tab1, tab2, tab3, tab4 = st.tabs(["📊 Огляд і метрики", "🫀 Сигнал ЕКГ та 1DMRLBP",
+                                  "🧮 Коди Адамара та чанки", "📏 Евклідові відстані"])
+
+# ============================================================================ Вкладка 1
+with tab1:
+    r1, eer = S["rank1"], S["eer"]
+    c = st.columns(5)
+    c[0].metric("Rank-1 точність", f"{100 * r1['mean']:.2f}%",
+                f"{100 * (r1['mean'] - PAPER['rank1']):+.2f} п.п. до статті", delta_color="normal")
+    c[1].metric("EER", f"{100 * eer['mean']:.2f}%",
+                f"{100 * (eer['mean'] - PAPER['eer']):+.2f} п.п. до статті", delta_color="inverse")
+    c[2].metric("Суб'єктів", "47", help="48 записів; 201 і 202 — одна особа")
+    c[3].metric("Матриця Адамара", f"{C.HADAMARD_ORDER}×{C.HADAMARD_ORDER}", help=f"Порядок 2^7, r = {C.R_DIM}")
+    c[4].metric("Час навчання чанку", f"{1000 * S['chunk_time_mean_all_rounds_s']:.1f} мс",
+                help=f"Середнє по всіх чанках і seed; m = {M['Ftr'].shape[1]} ознак 1DMRLBP")
+    st.caption(f"Значення — середнє по {n_seeds} випадкових розбиттях (seed 0…{n_seeds - 1}), "
+               f"фінальний (5-й) чанк; на кожне розбиття {S['n_test_per_seed']} тестових циклів.")
+
+    st.subheader("Стаття vs наш експеримент")
+
+    def ci(d, k=100):
+        return f"{k * d['mean']:.2f} (95% ДІ {k * d['ci95'][0]:.2f}–{k * d['ci95'][1]:.2f})"
+
+    comp = pd.DataFrame([
+        ["Rank-1 точність, %", "99.15", ci(r1), "не відтворено"],
+        ["EER, %", "0.64", ci(eer), "не відтворено"],
+        ["FAR при порозі EER, %", "—", ci(S["far_at_eer"]), "FAR = FRR у точці EER за визначенням"],
+        ["FRR при порозі EER, %", "—", ci(S["frr_at_eer"]), "у статті не наведено"],
+        ["Rank-1, еталони лише з побачених даних, %", "—", ci(S["rank1_seen_gallery"]), "додатковий режим"],
+        ["Batch-навчання (усі дані одним чанком), Rank-1 %", "—",
+         f"{100 * batch.rank1.mean():.2f} ± {100 * batch.rank1.std():.2f}", "онлайн ≈ batch?"],
+        ["Час навчання одного чанку, мс", "—", f"{1000 * S['chunk_time_mean_all_rounds_s']:.2f}", "CPU, numpy"],
+        ["Суб'єкти / тест на особу / чанки", "47 / 5 / 70+70+70+70+49", "47 / 5 / 70+70+70+70+49", "точно"],
+        ["Довжина циклу / r / порядок Адамара / ітерацій", "260 / 128 / 2⁷ / 6", "260 / 128 / 2⁷ / 6", "точно"],
+        ["α, β, θ, δ", "1, 1, 1, 1", "1, 1, 1, 1", "точно"],
+    ], columns=["Показник", "Стаття (Табл. 1)", "Наш експеримент", "Коментар"])
+    st.dataframe(comp, hide_index=True, width="stretch")
+
+    st.subheader("Абляції: що найбільше впливає на розрив зі статтею")
+    abl = pd.read_csv(C.RESULTS_DIR / "ablation.csv")
+    ag = abl.groupby("variant", sort=False).agg(r=("rank1", "mean"), rs=("rank1", "std"),
+                                                e=("eer", "mean")).reset_index()
+    fig = go.Figure(go.Bar(y=ag.variant, x=100 * ag.r, orientation="h", marker_color=BLUE,
+                           error_x=dict(type="data", array=100 * ag.rs, color=GRAY, thickness=1.2),
+                           text=[f"{100 * v:.1f}%  (EER {100 * e:.1f}%)" for v, e in zip(ag.r, ag.e)],
+                           textposition="inside", insidetextanchor="end", textfont=dict(color="white"),
+                           hovertemplate="%{y}<br>Rank-1 = %{x:.2f}%<extra></extra>"))
+    fig.add_vline(x=100 * PAPER["rank1"], line_dash="dot", line_color=GRAY,
+                  annotation_text="Стаття 99.15%", annotation_position="top")
+    fig.update_layout(xaxis_title=f"Rank-1, % (середнє ± SD, {n_seeds} seed)", xaxis_range=[0, 100],
+                      yaxis_autorange="reversed")
+    st.plotly_chart(style(fig, 300), width="stretch")
+
+    st.subheader("Результати по кожному seed (фінальний чанк)")
+    fin = chunks[chunks.chunk == chunks.chunk.max()].copy()
+    show = fin[["seed", "rank1", "eer", "far_at_eer", "frr_at_eer", "rank1_seen_gallery", "train_time_s"]].copy()
+    for col in ["rank1", "eer", "far_at_eer", "frr_at_eer", "rank1_seen_gallery"]:
+        show[col] = (100 * show[col]).round(2)
+    show["train_time_s"] = (1000 * show["train_time_s"]).round(2)
+    show.columns = ["seed", "Rank-1, %", "EER, %", "FAR, %", "FRR, %", "Rank-1 (побачені), %", "Час чанку, мс"]
+    st.dataframe(show, hide_index=True, width="stretch")
+
+    with st.expander("Якість детекції R-піків (Pan-Tompkins vs анотації MIT-BIH, допуск 150 мс)"):
+        st.write(f"Середня чутливість Se = **{100 * rq.Se.mean():.2f}%**, "
+                 f"+P = **{100 * rq.PPV.mean():.2f}%** по 48 записах.")
+        st.dataframe(rq.round(4), hide_index=True, width="stretch")
+    with st.expander("Параметри та середовище (для відтворюваності)"):
+        st.json({"config": summary["config"], "environment": summary["environment"]})
+
+# ============================================================================ Вкладка 2
+with tab2:
+    recs = [str(r) for r in C.RECORDS]
+    rec = st.selectbox("Запис MIT-BIH", recs, index=0, help="201 і 202 — одна особа")
+    raw, base, filt = sig_prev[rec]
+    t = np.arange(len(raw)) / C.FS
+
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08,
+                        subplot_titles=("Сирий сигнал і оцінка дрейфу ізолінії",
+                                        "Після видалення дрейфу (медіанні 200/600 мс) і НЧ 40 Гц"))
+    fig.add_trace(go.Scatter(x=t, y=raw, name="Сирий сигнал", line=dict(color=GRAY, width=1.2)), 1, 1)
+    fig.add_trace(go.Scatter(x=t, y=base, name="Базова лінія", line=dict(color=ORANGE, width=2)), 1, 1)
+    fig.add_trace(go.Scatter(x=t, y=filt, name="Відфільтрований", line=dict(color=BLUE, width=1.4)), 2, 1)
+    fig.update_xaxes(title_text="Час, с", row=2, col=1)
+    fig.update_yaxes(title_text="мВ", row=1, col=1)
+    fig.update_yaxes(title_text="мВ", row=2, col=1)
+    fig.update_layout(hovermode="x unified")
+    style(fig, 560).update_layout(legend=dict(y=-0.12, yanchor="top"), margin=dict(b=60))
+    st.plotly_chart(fig, width="stretch")
+
+    left, right = st.columns(2)
+    beats = beat_prev[rec]
+    tb = (np.arange(C.BEAT_LEN) - C.BEAT_PRE) / C.FS * 1000
+    with left:
+        fig = go.Figure()
+        for i, b in enumerate(beats):
+            fig.add_trace(go.Scatter(x=tb, y=b, mode="lines", line=dict(color=BLUE, width=1), opacity=0.25,
+                                     showlegend=i == 0, name="Окремі цикли", hoverinfo="skip"))
+        fig.add_trace(go.Scatter(x=tb, y=beats.mean(0), name="Середній цикл", line=dict(color=ORANGE, width=2.5)))
+        fig.add_vline(x=0, line_dash="dot", line_color=GRAY, annotation_text="R")
+        fig.update_layout(title=f"{len(beats)} серцевих циклів по {C.BEAT_LEN} точок",
+                          xaxis_title="Час від R-піку, мс", yaxis_title="мВ")
+        st.plotly_chart(style(fig), width="stretch")
+    with right:
+        k = st.slider("Номер циклу", 0, len(beats) - 1, 0)
+        d = st.selectbox("Роздільність d (відстань між сусідами)", list(C.LBP_D))
+        codes = lbp_codes(beats[k].astype(float), C.LBP_P, d)
+        fig = go.Figure(go.Histogram(x=codes, xbins=dict(start=-0.5, end=2 ** C.LBP_P - 0.5, size=1),
+                                     marker_color=BLUE, marker_line=dict(color="white", width=1)))
+        fig.update_layout(title=f"Гістограма 1D-LBP кодів (p = {C.LBP_P}, d = {d}), увесь цикл",
+                          xaxis_title=f"LBP-код (0…{2 ** C.LBP_P - 1})", yaxis_title="Кількість точок",
+                          bargap=0)
+        st.plotly_chart(style(fig), width="stretch")
+
+    vec = mrlbp(beats[k].astype(float))
+    fig = go.Figure(go.Scatter(y=vec, mode="lines", line=dict(color=BLUE, width=1.2), name="1DMRLBP"))
+    block = 2 ** C.LBP_P
+    for j in range(1, len(C.LBP_D) * C.LBP_WINDOWS):
+        fig.add_vline(x=j * block - 0.5, line_color="#d6d5d0", line_width=1,
+                      line_dash="solid" if j % C.LBP_WINDOWS == 0 else "dot")
+    for i, dd in enumerate(C.LBP_D):
+        fig.add_annotation(x=(i + 0.5) * C.LBP_WINDOWS * block, y=vec.max() * 1.05, text=f"d = {dd}",
+                           showarrow=False)
+    fig.update_layout(title=f"Повний вектор ознак 1DMRLBP (m = {len(vec)}: {len(C.LBP_D)} роздільності × "
+                            f"{C.LBP_WINDOWS} часові вікна × {block} кодів)",
+                      xaxis_title="Індекс ознаки", yaxis_title="Нормована частота")
+    st.plotly_chart(style(fig, 320), width="stretch")
+
+# ============================================================================ Вкладка 3
+with tab3:
+    H = hadamard_codes(C.HADAMARD_ORDER)
+    left, right = st.columns(2)
+    with left:
+        fig = go.Figure(go.Heatmap(z=H, colorscale=DIVERGING, zmin=-1, zmax=1,
+                                   colorbar=dict(title="", tickvals=[-1, 1]),
+                                   hovertemplate="рядок %{y}, стовпець %{x}: %{z}<extra></extra>"))
+        used = set(M["code_cols"].tolist())
+        fig.update_layout(title=f"Матриця Адамара {C.HADAMARD_ORDER}×{C.HADAMARD_ORDER}<br>"
+                                f"<sup>{len(used)} стовпців призначено особам як коди</sup>",
+                          xaxis_title="Стовпець (код)", yaxis_title="Розряд коду", yaxis_autorange="reversed")
+        st.plotly_chart(style(fig, 460), width="stretch")
+    with right:
+        order = np.argsort(M["code_subjects"])
+        cols = M["code_cols"][order]
+        P = H[:, cols]
+        G = P.T @ P / C.HADAMARD_ORDER
+        labels = [str(s) for s in M["code_subjects"][order]]
+        fig = go.Figure(go.Heatmap(z=G, x=labels, y=labels, colorscale=DIVERGING, zmin=-1, zmax=1,
+                                   hovertemplate="%{y} · %{x}: %{z:.2f}<extra></extra>"))
+        fig.update_layout(title="Ортогональність еталонів: hᵢᵀhⱼ / r<br><sup>одинична матриця = коди попарно ортогональні</sup>",
+                          xaxis_title="Особа (запис)", yaxis_title="Особа (запис)", yaxis_autorange="reversed")
+        st.plotly_chart(style(fig, 460), width="stretch")
+
+    st.subheader("Динаміка онлайн-донавчання матриці W по чанках")
+    agg = chunks.groupby("chunk").agg(r_m=("rank1", "mean"), r_lo=("rank1", "min"), r_hi=("rank1", "max"),
+                                      e_m=("eer", "mean"), e_lo=("eer", "min"), e_hi=("eer", "max"),
+                                      s_m=("rank1_seen_gallery", "mean"), n=("n_seen", "first"),
+                                      subj=("n_subjects_seen", "mean"), tm=("train_time_s", "mean")).reset_index()
+    xl = [f"Chunk {c}<br>({n} зразків)" for c, n in zip(agg.chunk, agg.n)]
+    left, right = st.columns(2)
+    with left:
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=xl + xl[::-1], y=list(100 * agg.r_hi) + list(100 * agg.r_lo[::-1]),
+                                 mode="lines", fill="toself", fillcolor="rgba(42,120,214,0.15)", line=dict(width=0),
+                                 name=f"Мін–макс ({n_seeds} seed)", hoverinfo="skip"))
+        fig.add_trace(go.Scatter(x=xl, y=100 * agg.r_m, name="Rank-1 (еталони: вся train)",
+                                 mode="lines+markers", line=dict(color=BLUE, width=2), marker=dict(size=9)))
+        fig.add_trace(go.Scatter(x=xl, y=100 * agg.s_m, name="Rank-1 (еталони: лише побачені)",
+                                 mode="lines+markers", line=dict(color=AQUA, width=2, dash="dash"),
+                                 marker=dict(size=9)))
+        fig.add_hline(y=100 * PAPER["rank1"], line_dash="dot", line_color=GRAY,
+                      annotation_text="Стаття: 99.15%", annotation_position="bottom right")
+        fig.update_layout(title="Rank-1 точність після кожного чанку", yaxis_title="Rank-1, %",
+                          hovermode="x unified")
+        st.plotly_chart(style(fig), width="stretch")
+    with right:
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=xl + xl[::-1], y=list(100 * agg.e_hi) + list(100 * agg.e_lo[::-1]),
+                                 mode="lines", fill="toself", fillcolor="rgba(235,104,52,0.15)", line=dict(width=0),
+                                 name=f"Мін–макс ({n_seeds} seed)", hoverinfo="skip"))
+        fig.add_trace(go.Scatter(x=xl, y=100 * agg.e_m, name="EER", mode="lines+markers",
+                                 line=dict(color=ORANGE, width=2), marker=dict(size=9)))
+        fig.add_hline(y=100 * PAPER["eer"], line_dash="dot", line_color=GRAY,
+                      annotation_text="Стаття: 0.64%", annotation_position="top right")
+        fig.update_layout(title="EER після кожного чанку", yaxis_title="EER, %", hovermode="x unified")
+        st.plotly_chart(style(fig), width="stretch")
+
+    tbl = agg[["chunk", "n", "subj", "r_m", "s_m", "e_m", "tm"]].copy()
+    tbl[["r_m", "s_m", "e_m"]] = (100 * tbl[["r_m", "s_m", "e_m"]]).round(2)
+    tbl["tm"] = (1000 * tbl["tm"]).round(2)
+    tbl.columns = ["Чанк", "Зразків побачено", "Осіб побачено (сер.)", "Rank-1, %",
+                   "Rank-1 (побачені), %", "EER, %", "Час навчання чанку, мс"]
+    st.dataframe(tbl, hide_index=True, width="stretch")
+
+    W = M["W"]
+    dW = [np.linalg.norm(W[i] - W[i - 1]) / np.linalg.norm(W[i]) for i in range(1, len(W))]
+    fig = go.Figure(go.Bar(x=[f"W({i}) → W({i + 1})" for i in range(1, len(W))], y=dW, marker_color=BLUE,
+                           hovertemplate="%{x}: %{y:.3f}<extra></extra>"))
+    fig.update_layout(title=f"Відносна зміна проєкційної матриці W ({W.shape[1]}×{W.shape[2]}) між чанками, seed {C.SEED}",
+                      yaxis_title="‖ΔW‖F / ‖W‖F")
+    st.plotly_chart(style(fig, 300), width="stretch")
+
+# ============================================================================ Вкладка 4
+with tab4:
+    gen, imp, thr0 = M["genuine"], M["impostor"], float(M["eer_thr"])
+    st.caption(f"Основний seed = {C.SEED}, після останнього чанку: {len(gen)} genuine і {len(imp)} impostor пар "
+               "(кожен тестовий цикл проти еталона кожної з 47 осіб).")
+    thr = st.slider("Поріг прийняття (евклідова відстань)", float(min(gen.min(), imp.min())),
+                    float(np.percentile(imp, 99)), thr0)
+    far = float((imp <= thr).mean())
+    frr = float((gen > thr).mean())
+    c = st.columns(3)
+    c[0].metric("FAR при порозі", f"{100 * far:.2f}%")
+    c[1].metric("FRR при порозі", f"{100 * frr:.2f}%")
+    c[2].metric("EER (seed 0)", f"{100 * float(M['eer']):.2f}%", help=f"Поріг EER = {thr0:.2f}")
+
+    xs = np.linspace(min(gen.min(), imp.min()), np.percentile(imp, 99.5), 400)
+    fig = go.Figure()
+    fig.add_trace(go.Histogram(x=imp, histnorm="probability density", name="Impostor («чужі»)",
+                               marker_color=ORANGE, opacity=0.45, nbinsx=80))
+    fig.add_trace(go.Histogram(x=gen, histnorm="probability density", name="Genuine («свої»)",
+                               marker_color=BLUE, opacity=0.55, nbinsx=40))
+    fig.add_trace(go.Scatter(x=xs, y=gaussian_kde(imp)(xs), name="Щільність impostor",
+                             line=dict(color=ORANGE, width=2)))
+    fig.add_trace(go.Scatter(x=xs, y=gaussian_kde(gen)(xs), name="Щільність genuine",
+                             line=dict(color=BLUE, width=2)))
+    fig.add_vline(x=thr, line_dash="dash", line_color="#52514e", annotation_text=f"поріг {thr:.2f}")
+    fig.update_layout(barmode="overlay", title="Розподіл евклідових відстаней до еталонів",
+                      xaxis_title="Евклідова відстань у латентному просторі", yaxis_title="Щільність")
+    st.plotly_chart(style(fig, 420), width="stretch")
+
+    left, right = st.columns(2)
+    with left:
+        D = M["D"][-1]
+        yte, e_ids = M["yte"], M["e_ids"]
+        avg = np.stack([D[yte == s].mean(0) for s in e_ids])
+        lab = [str(s) for s in e_ids]
+        fig = go.Figure(go.Heatmap(z=avg, x=lab, y=lab, colorscale=SEQ_BLUE_R,
+                                   colorbar=dict(title="відстань"),
+                                   hovertemplate="запит %{y} → еталон %{x}: %{z:.2f}<extra></extra>"))
+        fig.update_layout(title="Середня відстань: тестові цикли → еталони<br><sup>темніше = ближче; діагональ — «свої»</sup>",
+                          xaxis_title="Еталон (код/особа)", yaxis_title="Запит (особа)",
+                          yaxis_autorange="reversed")
+        st.plotly_chart(style(fig, 520), width="stretch")
+    with right:
+        pred = M["pred"][-1]
+        cm = pd.crosstab(pd.Categorical(yte, e_ids), pd.Categorical(pred, e_ids), dropna=False).to_numpy()
+        fig = go.Figure(go.Heatmap(z=cm, x=lab, y=lab, colorscale=SEQ_BLUE, zmin=0, zmax=C.N_TEST,
+                                   colorbar=dict(title="к-сть"),
+                                   hovertemplate="справжня %{y} → прогноз %{x}: %{z}<extra></extra>"))
+        acc = float((pred == yte).mean())
+        fig.update_layout(title=f"Матриця плутанини Rank-1 (точність {100 * acc:.2f}%)",
+                          xaxis_title="Прогноз", yaxis_title="Справжня особа", yaxis_autorange="reversed")
+        st.plotly_chart(style(fig, 520), width="stretch")
+
+    left, right = st.columns(2)
+    FAR, FRR = M["far"], M["frr"]
+    with left:
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=100 * FAR, y=100 * (1 - FRR), name="ROC", line=dict(color=BLUE, width=2)))
+        fig.add_trace(go.Scatter(x=[0, 100], y=[0, 100], name="Випадковий", mode="lines", line=dict(color=GRAY, dash="dot", width=1)))
+        fig.add_trace(go.Scatter(x=[100 * far], y=[100 * (1 - frr)], mode="markers", name="Поточний поріг",
+                                 marker=dict(color=ORANGE, size=11, line=dict(color="white", width=2))))
+        auc = float(np.trapezoid(1 - FRR, FAR))
+        fig.update_layout(title=f"ROC (AUC = {auc:.4f})", xaxis_title="FAR, %", yaxis_title="GAR = 1 − FRR, %")
+        st.plotly_chart(style(fig), width="stretch")
+    with right:
+        eps = 1e-4
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=100 * np.clip(FAR, eps, 1), y=100 * np.clip(FRR, eps, 1), name="DET",
+                                 line=dict(color=BLUE, width=2)))
+        fig.add_trace(go.Scatter(x=[0.01, 100], y=[0.01, 100], name="FAR = FRR", mode="lines",
+                                 line=dict(color=GRAY, dash="dot", width=1)))
+        fig.add_trace(go.Scatter(x=[100 * float(M["eer"])], y=[100 * float(M["eer"])], mode="markers",
+                                 name=f"EER = {100 * float(M['eer']):.2f}%",
+                                 marker=dict(color=ORANGE, size=11, line=dict(color="white", width=2))))
+        fig.update_xaxes(type="log", title="FAR, % (лог.)")
+        fig.update_yaxes(type="log", title="FRR, % (лог.)")
+        fig.update_layout(title="DET-крива (FAR проти FRR)")
+        st.plotly_chart(style(fig), width="stretch")

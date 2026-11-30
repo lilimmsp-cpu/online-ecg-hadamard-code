@@ -1,0 +1,12 @@
+# середовище
+venv/
+__pycache__/
+*.pyc
+.env
+.streamlit/secrets.toml
+
+# сирі дані MIT-BIH (завантажуються автоматично з PhysioNet)
+data/mit-bih/
+
+# великий кеш усіх ~106 тис. циклів (перебудовується за ~2 хв)
+cache/beats_all.npz
