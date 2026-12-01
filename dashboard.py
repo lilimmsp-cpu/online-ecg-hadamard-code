@@ -79,8 +79,9 @@ st.title("Онлайн ECG-біометрія на кодах Адамара —
 st.caption("Wang K., Yang G., Huang Y., Yang L., Yin Y. *Online ECG Biometrics via Hadamard Code.* "
            "ICASSP 2022, pp. 2924–2928. DOI: 10.1109/ICASSP43922.2022.9747753 · База: MIT-BIH Arrhythmia (47 осіб)")
 
-tab1, tab2, tab3, tab4 = st.tabs(["📊 Огляд і метрики", "🫀 Сигнал ЕКГ та 1DMRLBP",
-                                  "🧮 Коди Адамара та чанки", "📏 Евклідові відстані"])
+tab1, tab2, tab3, tab4, tab5 = st.tabs(["📊 Огляд і метрики", "🫀 Сигнал ЕКГ та 1DMRLBP",
+                                        "🧮 Коди Адамара та чанки", "📏 Евклідові відстані",
+                                        "🧑‍🤝‍🧑 Ідентифікація 47 пацієнтів"])
 
 # ============================================================================ Вкладка 1
 with tab1:
@@ -549,3 +550,123 @@ with tab4:
         fig.update_yaxes(type="log", title="FRR, % (лог.)")
         fig.update_layout(title="DET-крива (FAR проти FRR)")
         st.plotly_chart(style(fig), width="stretch")
+
+
+# ============================================================================ Вкладка 5
+TYPE_COLOR = {"N": BLUE, "L": ORANGE, "R": AQUA, "/": "#eda100", "A": "#e87ba4"}
+TYPE_UA = {"N": "норма (N)", "L": "блокада ЛНПГ (L)", "R": "блокада ПНПГ (R)", "/": "стимульований (/)",
+           "A": "передсердна ЕС (A)"}
+
+
+@st.cache_data
+def load_identification():
+    """Результати src.identification: по пацієнтах, CMC, найчастіші помилки."""
+    return (pd.read_csv(C.RESULTS_DIR / "identification_per_patient.csv"),
+            pd.read_csv(C.RESULTS_DIR / "identification_cmc.csv"),
+            pd.read_csv(C.RESULTS_DIR / "identification_top_confusions.csv"))
+
+
+with tab5:
+    pp, cmc, top = load_identification()
+    cm_ = cmc.groupby("k").rate.agg(["mean", "std"])
+    st.caption("Кожен пацієнт: 10 seed × 5 тестових циклів = 50 запитів, кожен проти еталонів усіх 47 осіб "
+               "(модель після 5-го чанку).")
+    k = st.columns(5)
+    k[0].metric("Rank-1", f"{100 * cm_.loc[1, 'mean']:.2f}%", help=f"SD {100 * cm_.loc[1, 'std']:.2f} між seed")
+    k[1].metric("Rank-5", f"{100 * cm_.loc[5, 'mean']:.2f}%")
+    k[2].metric("Rank-10", f"{100 * cm_.loc[10, 'mean']:.2f}%")
+    k[3].metric("Rank-1 ≥ 90%", f"{(pp.rank1 >= 0.9).sum()} / 47", help="Кількість пацієнтів")
+    k[4].metric("Rank-1 < 50%", f"{(pp.rank1 < 0.5).sum()} / 47", help="Кількість пацієнтів")
+
+    left, right = st.columns([1, 2])
+    with left:
+        a_ = cm_.loc[:20]
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=list(a_.index) + list(a_.index[::-1]),
+                                 y=list(100 * (a_["mean"] + a_["std"])) + list(100 * (a_["mean"] - a_["std"]))[::-1],
+                                 mode="lines", fill="toself", fillcolor="rgba(42,120,214,0.15)", line=dict(width=0),
+                                 name="± SD", hoverinfo="skip"))
+        fig.add_trace(go.Scatter(x=a_.index, y=100 * a_["mean"], mode="lines+markers", name="CMC",
+                                 line=dict(color=BLUE, width=2), marker=dict(size=6),
+                                 hovertemplate="Rank-%{x}: %{y:.2f}%<extra></extra>"))
+        fig.update_layout(title="Крива CMC", xaxis_title="Ранг k", yaxis_title="Ідентифіковано, %",
+                          yaxis_range=[70, 100])
+        st.plotly_chart(style(fig, 380), width="stretch")
+    with right:
+        p_ = pp.sort_values("rank1", ascending=False)
+        fig = go.Figure()
+        for t in TYPE_UA:
+            g = p_[p_.dominant_type == t]
+            if len(g):
+                fig.add_trace(go.Bar(x=g.patient.astype(str), y=100 * g.rank1, name=TYPE_UA[t],
+                                     marker_color=TYPE_COLOR[t],
+                                     customdata=np.stack([100 * g.rank5, g.margin, g.most_confused_with], 1),
+                                     hovertemplate="пацієнт %{x}<br>Rank-1 %{y:.0f}%, Rank-5 %{customdata[0]:.0f}%"
+                                                   "<br>запас %{customdata[1]:.2f}<br>плутається з "
+                                                   "%{customdata[2]}<extra></extra>"))
+        fig.add_hline(y=100 * pp.rank1.mean(), line_dash="dash", line_color=GRAY,
+                      annotation_text=f"середнє {100 * pp.rank1.mean():.1f}%")
+        fig.update_layout(title="Rank-1 кожного пацієнта (колір — домінантний тип удару)", yaxis_title="Rank-1, %",
+                          xaxis=dict(type="category", categoryorder="array",
+                                     categoryarray=p_.patient.astype(str).tolist(), tickfont=dict(size=10)),
+                          bargap=0.2)
+        st.plotly_chart(style(fig, 380), width="stretch")
+
+    st.subheader("Пацієнт крупним планом")
+    names5 = pp.sort_values("rank1").patient.astype(str).tolist()
+    sel = st.selectbox("Пацієнт (від найгіршого до найкращого)", names5, key="id_pat")
+    r = pp[pp.patient.astype(str) == sel].iloc[0]
+    k = st.columns(5)
+    k[0].metric("Rank-1", f"{100 * r.rank1:.0f}%", help=f"SD між seed {100 * r.rank1_sd_seeds:.0f} п.п.")
+    k[1].metric("Rank-5", f"{100 * r.rank5:.0f}%")
+    k[2].metric("Ранг свого еталона", f"{r.mean_rank:.2f}", help="Середній по 50 запитах")
+    k[3].metric("Запас розділення", f"{r.margin:+.2f}", help="d(найближчий чужий) − d(свій), середнє")
+    k[4].metric("Чутливість детекції R", f"{100 * r.rpeak_Se:.2f}%")
+    st.caption(f"Відведення {r.lead}; домінантний тип удару — {TYPE_UA.get(r.dominant_type, r.dominant_type)} "
+               f"({100 * r.dominant_share:.1f}% циклів запису); найчастіше плутається з "
+               f"**{r.most_confused_with}** ({r.n_confused} з 50 запитів).")
+    ids5 = {("201+202" if int(s_) == 201 else str(int(s_))): int(s_) for s_ in M["e_ids"]}
+    s_a = ids5[sel]
+    tb5 = (np.arange(C.BEAT_LEN) - C.BEAT_PRE) / C.FS * 1000
+    fig = go.Figure()
+    for j, b_ in enumerate(M["beats_te"][M["yte"] == s_a]):
+        fig.add_trace(go.Scatter(x=tb5, y=b_, mode="lines", line=dict(color="#0b0b0b", width=1), opacity=0.6,
+                                 name="тестові цикли (seed 0)", showlegend=j == 0, hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=tb5, y=M["beats_tr"][M["ytr"] == s_a].mean(0), mode="lines",
+                             line=dict(color=BLUE, width=3), name=f"еталон {sel}"))
+    if r.most_confused_with != "—":
+        o_ = ids5[str(r.most_confused_with)]
+        fig.add_trace(go.Scatter(x=tb5, y=M["beats_tr"][M["ytr"] == o_].mean(0), mode="lines",
+                                 line=dict(color=ORANGE, width=2.5, dash="dash"),
+                                 name=f"еталон {r.most_confused_with} (найчастіша помилка)"))
+    fig.update_layout(title=f"ЕКГ пацієнта {sel} та пацієнта, з яким його найчастіше плутають",
+                      xaxis_title="мс від R-піку", yaxis_title="мВ", hovermode="x unified")
+    st.plotly_chart(style(fig, 380), width="stretch")
+
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Найчастіші помилки ідентифікації** (із 50 запитів)")
+        st.dataframe(top.rename(columns={"pair": "справжній → прогноз", "count": "кількість"}), hide_index=True,
+                     width="stretch")
+    with right:
+        fig = go.Figure(go.Scatter(x=100 * pp.rpeak_Se, y=100 * pp.rank1, mode="markers", text=pp.patient,
+                                   marker=dict(color=BLUE, size=9, line=dict(color="white", width=1)),
+                                   hovertemplate="пацієнт %{text}<br>Se %{x:.2f}%<br>Rank-1 %{y:.0f}%"
+                                                 "<extra></extra>"))
+        cor = json.load(open(C.RESULTS_DIR / "identification_correlations.json"))
+        fig.update_layout(title=f"Rank-1 vs якість детекції R-піків<br><sup>Спірмен ρ = {cor['rho_se']:.2f}, "
+                                f"p = {cor['p_se']:.1e}</sup>",
+                          xaxis_title="Чутливість детекції R-піків, %", yaxis_title="Rank-1, %")
+        st.plotly_chart(style(fig, 360), width="stretch")
+
+    st.markdown("**Повна таблиця 47 пацієнтів** (клікніть заголовок, щоб відсортувати)")
+    t_ = pp[["patient", "lead", "dominant_type", "dominant_share", "rank1", "rank1_sd_seeds", "rank5", "mean_rank",
+             "d_own", "d_nearest_impostor", "margin", "eer_vs_nearest", "most_confused_with", "n_confused",
+             "rpeak_Se"]].copy()
+    for c_ in ["dominant_share", "rank1", "rank1_sd_seeds", "rank5", "eer_vs_nearest", "rpeak_Se"]:
+        t_[c_] = 100 * t_[c_]
+    t_.columns = ["Пацієнт", "Відв.", "Тип", "Частка типу, %", "Rank-1, %", "SD, п.п.", "Rank-5, %", "Сер. ранг",
+                  "d свій", "d найбл. чужий", "Запас", "EER*, %", "Плутається з", "Разів", "Se R-піків, %"]
+    st.dataframe(t_.round(2), hide_index=True, width="stretch", height=420)
+    st.caption("EER* — EER пацієнта проти його найближчого чужого еталона (песимістична оцінка). "
+               "Повний аналіз — у REPORT.md.")

@@ -51,8 +51,10 @@ DOI: [10.1109/ICASSP43922.2022.9747753](https://doi.org/10.1109/ICASSP43922.2022
 | Гомогенні цикли + сирий цикл (без 1DMRLBP) | 90.8 | 11.8 |
 | Будь-які цикли + сирий цикл (без 1DMRLBP) | 79.9 | 18.4 |
 
-![Точність і EER по чанках](results/fig_chunks_rank1_eer.png)
-![Розподіл відстаней і DET](results/fig_distances_det.png)
+![Точність і EER по чанках](results/figures/fig06_chunks.png)
+![Rank-1 по пацієнтах](results/figures/fig09_per_patient_rank1.png)
+
+**Повний науковий звіт** з методами, статистикою, 14 рисунками та таблицею ідентифікації всіх 47 пацієнтів: [REPORT.md](REPORT.md).
 
 ## Пайплайн і параметри
 
@@ -83,7 +85,8 @@ DOI: [10.1109/ICASSP43922.2022.9747753](https://doi.org/10.1109/ICASSP43922.2022
 py -3.12 -m venv venv
 venv\Scripts\pip install -r requirements.txt
 venv\Scripts\python -m src.run_experiment   # ~5 хв: сам завантажить MIT-BIH (~100 МБ) у data/mit-bih
-venv\Scripts\python -m src.make_figures      # results/*.png
+venv\Scripts\python -m src.identification    # аналіз кожного з 47 пацієнтів (~1 хв)
+venv\Scripts\python -m src.make_figures      # results/figures/*.png
 venv\Scripts\streamlit run dashboard.py      # або run_app.bat
 ```
 
@@ -107,6 +110,8 @@ venv\Scripts\streamlit run dashboard.py      # або run_app.bat
      таблиця з рішенням Rank-1 та верифікації;
    - запас розділення для всіх пацієнтів (до свого еталона vs до найближчого чужого),
      матриця відстаней, матриця плутанини, криві ROC і DET.
+5. **Ідентифікація 47 пацієнтів** — підсумок по 10 seed: CMC, Rank-1 кожного пацієнта, найчастіші
+   помилки, зв'язок з типом удару та якістю детекції R-піків, повна таблиця.
 
 ## Структура
 
@@ -116,7 +121,9 @@ src/preprocessing.py   завантаження, фільтри, Pan-Tompkins, �
 src/features.py        1DMRLBP
 src/model.py           онлайн-модель (рівн. 6–10), коди Адамара, FAR/FRR/EER
 src/run_experiment.py  повний експеримент, абляції, кеш
-src/make_figures.py    графіки для публікації
+src/identification.py  ідентифікація 47 пацієнтів: CMC, таблиця по пацієнтах, плутанина
+src/make_figures.py    рисунки для звіту (300 dpi)
+REPORT.md              науковий звіт
 dashboard.py           Streamlit-дашборд (4 вкладки)
 results/               CSV/JSON метрик, PNG-графіки
 cache/                 проміжні результати для дашборду (W по чанках, відстані, ознаки)
