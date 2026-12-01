@@ -54,7 +54,7 @@ DOI: [10.1109/ICASSP43922.2022.9747753](https://doi.org/10.1109/ICASSP43922.2022
 ![Точність і EER по чанках](results/figures/fig06_chunks.png)
 ![Rank-1 по пацієнтах](results/figures/fig09_per_patient_rank1.png)
 
-**Повний науковий звіт** з методами, статистикою, 14 рисунками та таблицею ідентифікації всіх 47 пацієнтів: [REPORT.md](REPORT.md).
+**Повний науковий звіт** з методами, статистикою, 14 рисунками та таблицею ідентифікації всіх 47 пацієнтів: [REPORT.md](REPORT.md); версія для Word — [results/REPORT.docx](results/REPORT.docx).
 
 ## Пайплайн і параметри
 
@@ -87,6 +87,7 @@ venv\Scripts\pip install -r requirements.txt
 venv\Scripts\python -m src.run_experiment   # ~5 хв: сам завантажить MIT-BIH (~100 МБ) у data/mit-bih
 venv\Scripts\python -m src.identification    # аналіз кожного з 47 пацієнтів (~1 хв)
 venv\Scripts\python -m src.make_figures      # results/figures/*.png
+venv\Scripts\python -m src.make_docx         # results/REPORT.docx (Word) з REPORT.md
 venv\Scripts\streamlit run dashboard.py      # або run_app.bat
 ```
 
@@ -124,6 +125,7 @@ src/run_experiment.py  повний експеримент, абляції, ке
 src/identification.py  ідентифікація 47 пацієнтів: CMC, таблиця по пацієнтах, плутанина
 src/make_figures.py    рисунки для звіту (300 dpi)
 REPORT.md              науковий звіт
+src/make_docx.py       REPORT.md → results/REPORT.docx (формули, таблиці, рисунки)
 dashboard.py           Streamlit-дашборд (4 вкладки)
 results/               CSV/JSON метрик, PNG-графіки
 cache/                 проміжні результати для дашборду (W по чанках, відстані, ознаки)

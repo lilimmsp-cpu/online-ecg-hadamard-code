@@ -25,6 +25,7 @@ jmespath==1.1.0
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
 kiwisolver==1.5.1
+lxml==6.2.1
 MarkupSafe==3.0.4
 matplotlib==3.11.2
 multidict==7.2.1
@@ -43,6 +44,7 @@ pycparser==3.12
 pydeck==0.9.3
 pyparsing==3.3.3
 python-dateutil==2.9.0.post0
+python-docx==1.2.0
 python-multipart==0.0.34
 referencing==0.37.0
 requests==2.34.2
